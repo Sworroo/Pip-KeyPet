@@ -7,7 +7,7 @@
                  a<ax>,<ay>,<az> accelerometer (g, device axes), held until changed
                  S / W[g]       toggle shaking / walking on top of it (W0.6: a hard walk, 0.6 g bounce)
                  V<db>          room noise at about this many dB SPL; Q toggles someone blowing on the mic
-                 J<pct>[+]      the battery level, + while charging
+                 J<pct>[+|~][,mV] battery level, + charging, ~ on USB without charging
                  p<id>          side button (0 PWR, 1 BOOT)
                  n<name>        pin a mood by name, e.g. nrage (A turns the automatic mood back on)
                  T<hours>       jump the wall clock (the run starts at 2026-10-10 12:00 UTC)
@@ -23,6 +23,8 @@
                  g<gx>,<gy>,<gz> gyroscope, deg/s, device axes, held until changed
                  Z              "Обновление" on top: the panel is about to flash
                  E<0|1>         energy saving off/on
+                 O<seconds>     idle timeout, 0 disables it
+                 I<n>           character: 1 Chiikawa, 2 Hachiware, 3 Momonga, 4 Usagi
    .png saves the last frame. Prints pip's status at the end. --wav out.wav also records Pip's voice (16 kHz mono). */
 #include "fakephone.h"
 #include "mic.h"
@@ -37,6 +39,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#ifdef _WIN32
+#define popen _popen
+#define pclose _pclose
+#define PIPE_WRITE_MODE "wb"
+#define SHELL_QUOTE "\""
+#else
+#define PIPE_WRITE_MODE "w"
+#define SHELL_QUOTE "'"
+#endif
 
 #define S 466
 
@@ -105,7 +117,14 @@ static void run_event(const char *ev)
     else if (ev[0] == 'S') shaking = !shaking;
     else if (ev[0] == 'V') room_db = (float)atof(ev + 1);
     else if (ev[0] == 'Q') blowing = !blowing, room_db = room_db < 0 ? 30 : room_db;
-    else if (ev[0] == 'J') shell_battery(atoi(ev + 1), strchr(ev, '+') != NULL);
+    else if (ev[0] == 'J') {
+        bool charging = strchr(ev, '+') != NULL;
+        int pct = atoi(ev + 1);
+        const char *mv = strchr(ev, ',');
+        shell_battery((shell_battery_t){.pct = pct, .mv = mv ? atoi(mv + 1) : 0,
+            .valid = true, .present = pct >= 0 || mv != NULL, .charging = charging,
+            .usb = charging || strchr(ev, '~') != NULL});
+    }
     else if (ev[0] == 'W') walking = !walking, walk_g = (float)atof(ev + 1);
     else if (ev[0] == 'p') shell_button(atoi(ev + 1)), shell_button_up(atoi(ev + 1));
     else if (ev[0] == 'n' && pip_find_mood(ev + 1) >= 0) pip_set_mood(pip_find_mood(ev + 1));
@@ -120,6 +139,8 @@ static void run_event(const char *ev)
     else if (ev[0] == 'P') shell_button(PIP_BTN_PWR);
     else if (ev[0] == 'Z') shell_updating();
     else if (ev[0] == 'E') pip_eco(atoi(ev + 1) != 0);
+    else if (ev[0] == 'I') pip_set_character(atoi(ev + 1));
+    else if (ev[0] == 'O') pip_power(atoi(ev + 1));
     else if (ev[0] == 'Y') shell_set_menu_style((shell_menu_style() + 1) % 3);
     else if (ev[0] == 'H') shell_set_theme(atoi(ev + 1));
     else if (ev[0] == 'L' || ev[0] == 'N' || ev[0] == 'C' || ev[0] == 'M') fake_phone(ev[0], atoi(ev + 1)); /* the fake iPhone */
@@ -181,7 +202,7 @@ int main(int argc, char **argv)
     lv_indev_set_read_cb(indev, read_cb);
     shell_create();
     fake_phone_init();
-    shell_battery(82, false); /* a pretend battery */
+    shell_battery((shell_battery_t){.pct = 82, .mv = 4110, .valid = true, .present = true});
 
     const char *ext = strrchr(out, '.');
     bool png = ext && !strcmp(ext, ".png");
@@ -189,13 +210,13 @@ int main(int argc, char **argv)
                      : png                      ? ""
                                                 : "-pix_fmt yuv420p";
     char cmd[1024];
-    snprintf(cmd, sizeof cmd, "ffmpeg -loglevel error -y -f rawvideo -pix_fmt rgb24 -s %dx%d -r %d -i - %s '%s'", S, S,
+    snprintf(cmd, sizeof cmd, "ffmpeg -loglevel error -y -f rawvideo -pix_fmt rgb24 -s %dx%d -r %d -i - %s " SHELL_QUOTE "%s" SHELL_QUOTE, S, S,
              fps, vf, out);
-    FILE *ff = popen(cmd, "w");
+    FILE *ff = popen(cmd, PIPE_WRITE_MODE);
     if (!ff) { perror("ffmpeg"); return 1; }
 
     int frames = (int)lroundf(secs * fps);
-    char *save = NULL, *ev = events ? strtok_r(events, " ", &save) : NULL;
+    char *ev = events ? strtok(events, " ") : NULL;
     uint32_t now = 0;
     double busy = 0;
     for (int f = 0; f <= frames; f++) {
@@ -205,7 +226,7 @@ int main(int argc, char **argv)
         now = t;
         while (ev && atof(ev) * 1000 <= now) {
             run_event(strchr(ev, ':') ? strchr(ev, ':') + 1 : ev);
-            ev = strtok_r(NULL, " ", &save);
+            ev = strtok(NULL, " ");
         }
         float sx = shaking ? 2.5f * sinf(ts * 2 * 3.14159f * 7) : 0;
         float wy = walking ? (walk_g ? walk_g : 0.35f) * sinf(ts * 2 * 3.14159f * 1.8f) : 0; /* along gravity: held upright */
@@ -241,9 +262,10 @@ int main(int argc, char **argv)
            in.fun, in.love, in.walk, in.day_mood);
     pet_why_t why;
     int base = pet_mood_why(pip_pet(), 0, &why);
-    printf("status: mood=%s reaction=%s steps=%d face_down=%d asleep=%d auto=%d screen=%s theme=%d phone=%s shots=%d base=%s why=%d.%d display=%d eco=%d mic=%d %s\n",
+    shell_discharge_t discharge = shell_discharge();
+    printf("status: mood=%s reaction=%s steps=%d face_down=%d asleep=%d auto=%d screen=%s theme=%d phone=%s shots=%d base=%s why=%d.%d display=%d level=%d eco=%d mic=%d character=%d rate=%d remaining=%d %s\n",
            in.mood, in.reaction, in.steps, in.face_down, in.asleep, in.auto_mood, shell_where(), theme_index(),
-           *fake_phone_last() ? fake_phone_last() : "-", fake_phone_shots(), pip_mood_name(base), why.kind, why.which, pip_display_on(), pip_eco_on(), pip_mic_wanted(),
-           fake_host_report());
+           *fake_phone_last() ? fake_phone_last() : "-", fake_phone_shots(), pip_mood_name(base), why.kind, why.which, pip_display_on(), pip_display_level(), pip_eco_on(), pip_mic_wanted(),
+           pip_character(), discharge.tenths_per_hour, discharge.minutes_left, fake_host_report());
     return pclose(ff) ? 1 : 0;
 }

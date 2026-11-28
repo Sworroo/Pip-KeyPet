@@ -67,7 +67,56 @@ lv_draw_buf_t *shell_icon(int icon)
 }
 int64_t shell_local_time(void) { return sh.now + (int64_t)sh.tz * 60; }
 
-static struct { int pct; bool charging; } bat = {-1, false};
+static shell_battery_t bat = {.pct = -1};
+enum { DISCHARGE_SAMPLE_MS = 60000, DISCHARGE_WINDOW = 30 };
+static struct {
+    struct { uint32_t tick; int pct; } samples[DISCHARGE_WINDOW + 1];
+    unsigned next, count;
+    uint32_t last;
+    shell_discharge_t estimate;
+} discharge;
+
+static void discharge_sample(shell_battery_t reading)
+{
+    if (!reading.valid || !reading.present || reading.usb || reading.charging || reading.pct < 0 || reading.pct > 100) {
+        discharge.count = 0;
+        discharge.estimate = (shell_discharge_t){0};
+        return;
+    }
+
+    uint32_t now = lv_tick_get();
+    unsigned capacity = sizeof discharge.samples / sizeof discharge.samples[0];
+    unsigned latest = (discharge.next + capacity - 1) % capacity;
+    if (now - discharge.last > 2 * DISCHARGE_SAMPLE_MS) discharge.count = 0;
+    discharge.last = now;
+    if (discharge.count && now - discharge.samples[latest].tick < DISCHARGE_SAMPLE_MS) return;
+
+    discharge.estimate = (shell_discharge_t){0};
+    /* Average a recent span of actual percentage readings, ignoring single-point gauge noise. */
+    for (unsigned i = discharge.count; i > 0; i--) {
+        unsigned oldest = (discharge.next + capacity - i) % capacity;
+        uint32_t elapsed = now - discharge.samples[oldest].tick;
+        if (elapsed > DISCHARGE_WINDOW * DISCHARGE_SAMPLE_MS) continue;
+        int drop = discharge.samples[oldest].pct - reading.pct;
+        if (elapsed >= 5 * DISCHARGE_SAMPLE_MS && drop >= 2) {
+            uint32_t divisor = (uint32_t)drop * DISCHARGE_SAMPLE_MS;
+            discharge.estimate.tenths_per_hour = (36000000u * drop + elapsed / 2) / elapsed;
+            discharge.estimate.minutes_left = (reading.pct * elapsed + divisor / 2) / divisor;
+        }
+        break;
+    }
+    discharge.samples[discharge.next].tick = now;
+    discharge.samples[discharge.next].pct = reading.pct;
+    discharge.next = (discharge.next + 1) % capacity;
+    if (discharge.count < capacity) discharge.count++;
+}
+
+shell_discharge_t shell_discharge(void)
+{
+    if (lv_tick_elaps(discharge.last) > 2 * DISCHARGE_SAMPLE_MS) return (shell_discharge_t){0};
+    return discharge.estimate;
+}
+
 static void bat_show(void)
 {
     if (!sh.bat) return;
@@ -77,12 +126,15 @@ static void bat_show(void)
     lv_obj_set_width(sh.bat_fill, 2 + 26 * bat.pct / 100);
     lv_obj_set_style_bg_color(sh.bat_fill, lv_color_hex(c), 0);
 }
-void shell_battery(int percent, bool charging)
+void shell_battery(shell_battery_t reading)
 {
-    bool changed = percent != bat.pct;
-    bat.pct = percent, bat.charging = charging, pip_battery(percent, charging);
+    bool changed = reading.pct != bat.pct;
+    bat = reading;
+    discharge_sample(bat);
+    pip_battery(bat.pct, bat.charging, bat.usb);
     if (changed) bat_show();
 }
+shell_battery_t shell_battery_state(void) { return bat; }
 int shell_battery_level(bool *charging)
 {
     if (charging) *charging = bat.charging;
@@ -680,9 +732,9 @@ void shell_home(void)
    back to Pip from the menu, back to the menu from an app unless the app uses it. */
 void shell_button(int id)
 {
-    bool dark = !pip_display_on();
+    bool idle = pip_idle();
     pip_seen();
-    if (dark) return; /* the press that wakes the screen does nothing else */
+    if (idle) return; /* the press that wakes the screen does nothing else */
     if (phone_button(id)) return; /* a call, the pairing or a banner answers first */
     lv_obj_t *now = lv_screen_active();
     if (now == sh.pip_scr) {
@@ -709,6 +761,11 @@ void shell_time(int64_t unix_s, int tz_min)
     sh.now = unix_s;
     sh.tz = tz_min;
     pip_time(unix_s, tz_min);
+    const app_t *app = sh.open >= 0 ? &apps[sh.open] : sh.group && sh.lo >= 0 ? &apps[sh.lo] : NULL;
+    bool keep_lit = app && app->keep_lit;
+    bool awake = sh.updating || keep_lit || (app && app->awake);
+    pip_hold_awake(awake, keep_lit);
+    if (!awake && pip_idle() && lv_screen_active() != sh.pip_scr && !phone_where()) shell_home();
 }
 
 void shell_button_up(int id)
@@ -723,9 +780,6 @@ void shell_gyro(float gx, float gy, float gz, float dt)
 
 void shell_imu(float ax, float ay, float az, float dt)
 {
-    bool awake = sh.open >= 0 && apps[sh.open].awake;
-    pip_hold_awake(awake || sh.updating);
-    if (!pip_display_on() && lv_screen_active() != sh.pip_scr && !awake && !phone_where()) shell_home(); /* asleep: back to his face */
     pip_shake_ok(sh.open < 0 || !apps[sh.open].imu); /* shaking a die is not shaking him */
     pip_imu(ax, ay, az, dt);
     if (sh.open >= 0 && apps[sh.open].imu) apps[sh.open].imu(ax, ay, az, dt);

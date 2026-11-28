@@ -177,6 +177,11 @@ static float glyph(int icon, float x, float y)
         float rays = fminf(segment(x, y, 0, -22, 0, -40, 4), fminf(segment(x, y, -10, -20, -24, -34, 4), segment(x, y, 10, -20, 24, -34, 4)));
         return fminf(body, rays);
     }
+    case ICON_BATTERY: {
+        float shell = fmaxf(box(x + 4, y, 32, 20, 5), -box(x + 4, y, 26, 14, 2));
+        float tip = box(x - 33, y, 4, 8, 2), fill = box(x + 12, y, 14, 9, 1);
+        return fminf(shell, fminf(tip, fill));
+    }
     case ICON_BT: { /* the Bluetooth rune, one stroke */
         static const float p[6][2] = {{-17, -14}, {17, 16}, {0, 32}, {0, -32}, {17, -16}, {-17, 14}};
         float d = 1e9f;

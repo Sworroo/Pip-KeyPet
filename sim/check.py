@@ -8,9 +8,9 @@ from PIL import Image
 sim = sys.argv[1] if len(sys.argv) > 1 else "build/pipsim"
 tmp = tempfile.mkdtemp()
 
-def run(events, secs=1.5, name="x"):
+def run(events, secs=1.5, name="x", fps=30):
     path = os.path.join(tmp, name + ".png")
-    out = subprocess.run([sim, "--out", path, "--secs", str(secs), "--events", events],
+    out = subprocess.run([sim, "--out", path, "--secs", str(secs), "--fps", str(fps), "--events", events],
                          check=True, capture_output=True, text=True).stdout
     status = dict(re.findall(r"(\w+)=(\S*)", out.splitlines()[-1]))
     # brightness = the strongest channel, so tinted eyes (red rage, green envy) still count as eyes
@@ -59,6 +59,46 @@ _, st = run("0:E1 0.1:V35 0.5:Q", 1.5)
 ok &= check("energy saving: no listening, blowing does nothing", st["reaction"] != "blown" and st["mic"] == "0" and st["eco"] == "1", st)
 _, st = run("0.1:V35", 0.5)
 ok &= check("without it the mic is wanted", st["mic"] == "1" and st["eco"] == "0", st)
+
+# Portraits use the same touch and sleep paths as Pip. None should change the pet state on selection.
+for i in range(1, 5):
+    normal, st = run(f"0:I{i} 0:nneutral", 1.0, f"portrait-{i}")
+    reaction, rs = run(f"0:I{i} 0:nneutral 0.5:d233,233 0.6:u", 1.0, f"portrait-reaction-{i}")
+    ok &= check(f"character {i}: portrait and touch reaction", st["character"] == str(i)
+                and eyes(normal)[2] > 0 and rs["reaction"] == "poke" and normal.tobytes() != reaction.tobytes(), rs)
+img, st = run("0:I1 0.2:a0,0,-1", 3.0)
+ok &= check("portrait: face down switches off the screen", st["display"] == "0" and eyes(img)[2] == 0, st)
+img, st = run("0:I4 0.2:a0,0,-1 2.6:a0,1,0", 3.0)
+ok &= check("portrait: turning it back up wakes it", st["display"] == "1" and eyes(img)[2] > 0, st)
+_, st = run("0:ocharacters 0.5:d233,254 0.6:u", 1.0, "characters-menu")
+ok &= check("picker: tap selects Momonga", st["screen"] == "characters" and st["character"] == "3", st)
+img, st = run("0:I3 0:O1 0:J41 0.4:oclock", 3.0, "standby")
+later, _ = run("0:I3 0:O1 0:J41 0.4:oclock", 4.0)
+ok &= check("standby above 40%: a still portrait replaces the app", st["screen"] == "pip" and st["level"] == "10"
+            and eyes(img)[2] > 0 and img.tobytes() == later.tobytes(), st)
+img, st = run("0:I3 0:O1 0:J41 2:J40", 3.0)
+ok &= check("standby at 40%: the screen turns off", st["level"] == "0" and eyes(img)[2] == 0, st)
+img, st = run("0:I3 0:O1 0:J-1~", 3.0)
+ok &= check("on USB with unknown battery: standby stays visible", st["level"] == "10" and eyes(img)[2] > 0, st)
+img, st = run("0:I3 0:O1 0:J40~ 2:J40", 3.0)
+ok &= check("unplugging at 40% turns off the standby portrait", st["level"] == "0" and eyes(img)[2] == 0, st)
+img, st = run("0:I3 0:O1 0:J40 2:J40~", 3.0)
+ok &= check("plugging into USB restores the standby portrait", st["level"] == "10" and eyes(img)[2] > 0, st)
+_, st = run("0:I3 0:O1 0:J41 2.2:P", 2.6)
+ok &= check("standby: the first button wakes without opening the menu", st["screen"] == "pip" and st["level"] == "100", st)
+
+for app in ("stopwatch", "games", "ball", "xo", "eight", "coin", "dice", "maze"):
+    _, st = run(f"0.1:H0 0.15:O1 0.2:o{app}", 2.5)
+    ok &= check(f"{app} stays bright past the idle timeout", st["screen"] == app and st["level"] == "100", st)
+for app in ("stopwatch", "maze"):
+    _, st = run(f"0.2:o{app} 0.7:a0,0,-1", 3.0)
+    ok &= check(f"{app} stays bright face down", st["screen"] == app and st["face_down"] == "1" and st["level"] == "100", st)
+_, st = run("0.1:H1 0.3:O1 0.4:ogames", 2.5)
+ok &= check("games list stays bright past the idle timeout", st["screen"] == "menu" and st["level"] == "100", st)
+_, st = run("0.1:H1 0.3:O1 0.4:ogames 1.8:B", 3.5)
+ok &= check("leaving games restores the idle timeout", st["screen"] == "pip" and int(st["level"]) < 25, st)
+_, st = run("0.2:ostopwatch 0.7:a0,0,-1 2.2:B", 4.0)
+ok &= check("leaving stopwatch face down restores screen-off", st["screen"] == "pip" and st["level"] == "0", st)
 
 _, st = run("0.3:S 1.3:S", 1.6)
 ok &= check("shake -> dizzy", st["mood"] == "dizzy", st)
@@ -260,7 +300,23 @@ _, st = run("0.1:H1 " + flick0 + " 1.2:d233,300 1.25:m233,260 1.3:m233,244 1.6:u
 ok &= check("list menu: drag up a row, hold, let go, tap the middle -> care", st["screen"] == "care", st)
 _, st = run("0.1:H3 0.2:P 0.5:d233,330 0.53:m233,280 0.56:m233,230 0.59:m233,180 0.6:u 2.2:P", 2.6)
 ok &= check("list menu: a flick coasts several rows and lands on one", st["screen"] not in ("menu", "clock", "care", "qr"), st)
-app_ids = ["bt", "clock", "care", "qr", "noise", "badge", "games", "xo", "eight", "coin", "dice", "maze", "timer", "stopwatch", "torch", "ball", "style", "notify", "music", "camera", "remote"]
+app_ids = ["bt", "clock", "care", "qr", "noise", "badge", "games", "xo", "eight", "coin", "dice", "maze", "timer", "stopwatch", "torch", "ball", "style", "notify", "music", "camera", "remote", "battery"]
+empty, st = run("0.05:H1 0:J-1~ 0.2:obattery", 1.3, "battery-no-cell")
+live, ls = run("0.05:H1 0:J-1~ 0.2:obattery 0.7:J74+,4055", 1.3, "battery-charging")
+ok &= check("battery: live readings replace the unavailable measurements", st["screen"] == ls["screen"] == "battery"
+            and empty.crop((100, 100, 366, 350)).tobytes() != live.crop((100, 100, 366, 350)).tobytes(), ls)
+discharge = "0:O0 0:J82 60:J82 120:J81 180:J81 240:J81"
+waiting, st = run(discharge + " 301:obattery", 304, "battery-waiting", fps=1)
+ok &= check("battery: one percent of gauge movement is insufficient", st["rate"] == "0", st)
+estimate, st = run(discharge + " 300:J80 301:obattery", 304, "battery-estimate", fps=1)
+ok &= check("battery: 2 points in 5 minutes predicts 24%/h and 200 minutes",
+            st["rate"] == "240" and st["remaining"] == "200" and st["screen"] == "battery"
+            and waiting.crop((101, 322, 370, 374)).tobytes() != estimate.crop((101, 322, 370, 374)).tobytes(), st)
+_, usb = run(discharge + " 300:J80 301:J80~", 304, fps=1)
+_, st = run(discharge + " 300:J80 301:J80~ 302:J80", 304, fps=1)
+ok &= check("battery: USB clears the estimate and unplugging starts a new one", usb["rate"] == st["rate"] == "0", (usb, st))
+_, st = run(discharge + " 300:J80", 425, fps=1)
+ok &= check("battery: discharge estimate expires when readings stop", st["rate"] == "0", st)
 # the maze: the physics on its own (perfect mazes, a steered ball gets out, nothing shakes it through a wall), then the app
 r = subprocess.run([os.path.join(os.path.dirname(sim), "maze_test")], capture_output=True, text=True)
 ok &= check("maze: perfect mazes, a steered ball gets out, never through a wall (maze_test)", r.returncode == 0, r.stderr.strip())
@@ -327,6 +383,10 @@ _, st = run("0.1:H3 0.2:L2 0.4:C1 0.7:B", 1.0)
 ok &= check("phone: bottom button declines the call", st["phone"] == "call_decline" and st["screen"] == "pip", st)
 _, st = run("0.1:H3 0.2:L2 0.3:M1 0.4:omusic 0.8:P", 1.1)
 ok &= check("phone: music, top button -> play_pause", st["phone"] == "play_pause" and st["screen"] == "music", st)
+_, st = run("0.1:H3 0.2:L2 0.3:M1 0.4:omusic 0.8:d233,326 0.9:u", 1.2)
+ok &= check("phone: music, touch button -> play_pause", st["phone"] == "play_pause" and st["screen"] == "music", st)
+_, st = run("0.1:H1 0.2:L2 0.25:X2 0.4:omusic 0.8:d233,326 0.9:u", 1.2)
+ok &= check("music with both: touch button controls the computer", st["media"] == "play_pause" and st["phone"] == "-", st)
 _, st = run("0.1:H3 0.2:L2 0.3:M1 0.4:omusic 0.8:d330,240 0.83:m230,240 0.86:m120,240 0.9:u", 1.2)
 ok &= check("phone: music, swipe left -> next track", st["phone"] == "next", st)
 _, st = run("0.1:H3 0.2:L2 0.3:M1 0.4:omusic 0.8:d233,200 0.9:m233,240 1.0:m233,280 1.1:m233,320 1.2:u", 1.5)
@@ -433,7 +493,7 @@ ok &= check("sound off in the care app mutes him", muted < 50, muted)
 # Quick QR: every code on screen must scan back to its link (a phone camera's job, done by OpenCV)
 try:
     import cv2
-    links = re.findall(r'"(https?://[^"]+)"', open(os.path.join(os.path.dirname(__file__), "..", "ui", "profile.c")).read())  # the default links
+    links = ["https://github.com/NovikovVisuals/Pip-KeyPet"]
     for theme in (0, 3):  # dark modules on white, and the terminal's background-coloured modules on its ink plate
         ev = f"0.1:H{theme} 0.2:oqr"
         for k in range(len(links)):

@@ -697,7 +697,7 @@ void phone_note_gone(uint32_t uid)
 
 static void host_send(int what, int dx, int dy);
 static struct {
-    lv_obj_t *scr, *head, *title, *artist, *time, *foot, *bar, *vol, *vol_label, *vol_fill;
+    lv_obj_t *scr, *head, *title, *artist, *time, *foot, *bar, *vol, *vol_label, *vol_fill, *play, *play_label;
     lv_timer_t *timer;
     lv_point_t press;
     int drag_y;
@@ -733,6 +733,7 @@ static void mu_update(lv_timer_t *t)
         lv_label_set_text(mu.head, th_label(!(playing || !has) ? "музыка // пауза" : TH_TERMINAL ? "пип-01 // музыка" : "музыка"));
         lv_label_set_text(mu.title, th_label(has ? ph.tr.title : "ничего не играет"));
         lv_label_set_text(mu.artist, has ? th_label(ph.tr.artist) : "");
+        lv_label_set_text(mu.play_label, th_label(playing ? "пауза" : "играть"));
         lv_obj_set_style_text_color(mu.title, lv_color_hex(playing || !has ? th->text : th->dim), 0);
         if (mu.foot) lv_label_set_text(mu.foot, th_label(playing ? TH_UP " пауза   " TH_DOWN " назад" : TH_UP " играть   " TH_DOWN " назад"));
     }
@@ -811,11 +812,20 @@ static void mu_input(lv_event_t *e)
         if (abs(dx) > 90 && abs(dy) < abs(dx) / 2) { /* swipe: the next or last track */
             if (!mu.pc) send(dx < 0 ? PHONE_NEXT : PHONE_PREV, 0);
             else host_send(dx < 0 ? HOST_TRACK_NEXT : HOST_TRACK_PREV, 0, 0), mu_plate(dx < 0 ? "следующий трек" : "предыдущий трек");
-        } else if (abs(dx) < 12 && abs(dy) < 12 && ph.link == PHONE_ON && ph.host == HOST_ON) { /* a tap: the other one */
+        } else if (abs(dx) < 12 && abs(dy) < 12 && lv_event_get_target_obj(e) != mu.play
+                   && ph.link == PHONE_ON && ph.host == HOST_ON) { /* a tap outside the button: the other one */
             ph.mu_phone = mu.pc;
             lv_async_call(mu_switch, NULL);
         }
     }
+}
+
+static void mu_play_tap(lv_event_t *e)
+{
+    (void)e;
+    lv_point_t p;
+    lv_indev_get_point(lv_indev_active(), &p);
+    if (abs(p.x - mu.press.x) < 12 && abs(p.y - mu.press.y) < 12) phone_music_button(PIP_BTN_PWR);
 }
 
 void phone_music_open(lv_obj_t *scr)
@@ -838,16 +848,21 @@ void phone_music_open(lv_obj_t *scr)
         lv_label_set_text(mu.head, th_label(TH_TERMINAL ? "пип-01 // компьютер" : "музыка // компьютер"));
         lv_label_set_text(mu.title, th_label("компьютер"));
         lv_obj_set_style_text_line_space(th_text_at(scr, th->tiny, th->dim, "свайп: трек\nвверх / вниз: громкость", -1, 236), 4, 0);
-        footer(scr, TH_UP " играть / пауза   " TH_DOWN " назад", 375);
+        footer(scr, TH_UP " играть / пауза   " TH_DOWN " назад", 380);
     } else {
         int bh = TH_TERMINAL ? 9 : 4;
         th_box(scr, SCR / 2 - BAR_W / 2, 250, BAR_W, bh, th->radius ? bh / 2 : 0, th_off()); /* the track's run */
         mu.bar = th_box(scr, SCR / 2 - BAR_W / 2, 250, 0, bh, th->radius ? bh / 2 : 0, th->accent);
         mu.time = th_text_at(scr, th->tiny, th_mute(), "", SCR / 2 - BAR_W / 2, 266);
-        mu.foot = footer(scr, "", 375);
+        mu.foot = footer(scr, "", 380);
     }
+    mu.play = th_button(scr, mu.pc ? "Играть / пауза" : "Играть", true, mu_play_tap);
+    mu.play_label = lv_obj_get_child(mu.play, 0);
+    lv_obj_add_flag(mu.play, LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_PRESS_LOCK);
+    lv_obj_set_width(mu.play, 228);
+    lv_obj_align(mu.play, LV_ALIGN_TOP_MID, 0, 301);
     if (ph.link == PHONE_ON && ph.host == HOST_ON) /* both here: a tap sends the music app to the other one */
-        th_text_at(scr, th->tiny, th_mute(), mu.pc ? "тап: iphone" : "тап: компьютер", -1, TH_TERMINAL ? 330 : 318);
+        th_text_at(scr, th->tiny, th_mute(), mu.pc ? "тап: iphone" : "тап: компьютер", -1, 83);
     /* the volume plate over the title while it changes (the computer's: what the last key did) */
     uint32_t plate = TH_TERMINAL ? th->text : th->panel, ink = TH_TERMINAL ? th->bg : th->text;
     mu.vol = th_box(scr, SCR / 2 - 130, 108, 260, 92, th->radius ? 18 : 0, plate);

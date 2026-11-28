@@ -203,15 +203,23 @@ details p{margin:8px 0 0}
           <div><label for="power">Засыпать, если Пипа не трогать</label>
             <select id="power">
               <option value="15">через 15 секунд (дольше всего работает)</option>
+              <option value="20">через 20 секунд</option>
               <option value="30">через 30 секунд</option>
               <option value="60">через 1 минуту</option>
               <option value="120">через 2 минуты</option>
               <option value="300">через 5 минут</option>
               <option value="0">никогда (батарея сядет быстро)</option>
             </select></div>
-          <p class="muted">Просыпается от касания, кнопки, если взять в руку, и при уведомлении. Бейдж, QR и фонарик не дают уснуть, пока открыты.</p>
+          <p class="muted">От USB или при заряде выше 40% в ожидании виден приглушённый неподвижный портрет. На батарее при 40% и ниже экран гаснет. Бейдж, QR и фонарик удерживают экран включённым.</p>
           <div><label for="bright">Яркость</label>
-            <div class="range"><input type="range" id="bright" min="10" max="100" step="5" value="80"><output id="brightOut">80%</output></div></div>
+            <div class="range"><input type="range" id="bright" min="10" max="100" step="5" value="55"><output id="brightOut">55%</output></div></div>
+          <div id="characterRow" hidden><label for="character">Персонаж</label>
+            <select id="character">
+              <option value="1">Чикава</option>
+              <option value="2">Хачиварэ</option>
+              <option value="3">Момонга</option>
+              <option value="4">Усаги</option>
+            </select></div>
           <div><label for="theme">Оформление</label>
             <select id="theme"><option value="1">Приборка — строгое, с оранжевым</option><option value="3">Диагностика — ретро-терминал</option></select></div>
         </div>
@@ -408,9 +416,11 @@ $('bright').oninput = e => $('brightOut').textContent = e.target.value + '%';
 function fill() {
   $('first').value = cfg.first; $('last').value = cfg.last; $('org').value = cfg.org; preview();
   cfg.links.forEach((l, i) => { $('ls' + i).value = l[0]; $('lh' + i).value = l[1]; $('lu' + i).value = l[2]; });
-  $('power').value = [15, 30, 60, 120, 300, 0].includes(cfg.power) ? cfg.power : 30;
+  $('power').value = [15, 20, 30, 60, 120, 300, 0].includes(cfg.power) ? cfg.power : 20;
   $('bright').value = cfg.bright; $('brightOut').textContent = cfg.bright + '%';
   $('eco').checked = !!cfg.eco;
+  $('characterRow').hidden = !Number.isInteger(cfg.character);
+  if (!$('characterRow').hidden) $('character').value = cfg.character;
   $('theme').value = cfg.theme; $('privacy').value = cfg.privacy;
   for (const [f] of FEATS) $('f' + f).checked = !!cfg.feat[f];
   $('ver').textContent = cfg.ver || '—';
@@ -425,6 +435,7 @@ $('saveLinks').onclick = async () => {
 $('power').onchange = e => send('power ' + e.target.value);
 $('bright').onchange = e => send('bright ' + e.target.value);
 $('eco').onchange = e => send('eco ' + (e.target.checked ? 1 : 0));
+$('character').onchange = e => send('character ' + e.target.value);
 $('theme').onchange = e => send('theme ' + e.target.value);
 $('privacy').onchange = e => send('privacy ' + e.target.value);
 $('feats').onchange = e => send(`feat ${e.target.id.slice(1)} ${e.target.checked ? 1 : 0}`);

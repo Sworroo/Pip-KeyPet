@@ -34,9 +34,10 @@ EMSCRIPTEN_KEEPALIVE void sim_init(unsigned seed)
     lv_indev_t *indev = lv_indev_create();
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, read_cb);
+    pip_set_character(CHAR_CHIIKAWA);
     shell_create();
     fake_phone_init();
-    shell_battery(82, false); /* a pretend battery */
+    shell_battery((shell_battery_t){.pct = 82, .mv = 4110, .valid = true, .present = true});
 }
 
 EMSCRIPTEN_KEEPALIVE uint16_t *sim_fb(void) { return fb; }

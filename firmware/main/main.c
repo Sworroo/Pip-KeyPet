@@ -91,7 +91,7 @@ static void privacy_load(void)
 }
 
 /* The owner's settings and profile (the badge, the QR links), kept in NVS: what the panel changes */
-static int bright = 80; /* the panel's full brightness, % */
+static int bright = 55; /* the panel's full brightness, % */
 static volatile bool bright_changed; /* the panel task applies it */
 int settings_brightness(void) { return bright; }
 void settings_bright(int pct) { bright = pct < 10 ? 10 : pct > 100 ? 100 : pct, bright_changed = true; }
@@ -119,22 +119,34 @@ static void profile_save(void)
     nvs_close(h);
 }
 
+static void character_save(int id)
+{
+    nvs_handle_t h;
+    if (nvs_open("keypet", NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_u8(h, "character", (uint8_t)id) == ESP_OK) nvs_commit(h);
+    nvs_close(h);
+}
+
 static void settings_load(void)
 {
+    pip_power(20);
+    pip_set_character(CHAR_CHIIKAWA);
     nvs_handle_t h;
     if (nvs_open("keypet", NVS_READONLY, &h) == ESP_OK) {
         int16_t power;
-        uint8_t feat, b, eco;
+        uint8_t feat, b, eco, character;
         size_t n = sizeof profile;
         if (nvs_get_i16(h, "power", &power) == ESP_OK) pip_power(power);
         if (nvs_get_u8(h, "feat", &feat) == ESP_OK)
             for (int f = 0; f < PIP_F_COUNT && f < 8; f++) pip_feature(f, feat >> f & 1);
-        if (nvs_get_u8(h, "bright", &b) == ESP_OK) bright = b < 10 ? 10 : b > 100 ? 100 : b;
+        if (nvs_get_u8(h, "bright", &b) == ESP_OK) settings_bright(b);
         if (nvs_get_u8(h, "eco", &eco) == ESP_OK) pip_eco(eco);
+        if (nvs_get_u8(h, "character", &character) == ESP_OK) pip_set_character(character);
         if (nvs_get_blob(h, "profile", &profile, &n) != ESP_OK || n != sizeof profile) n = 0; /* a size of its own: the defaults stay */
         nvs_close(h);
     }
     profile_on_change(profile_save);
+    pip_on_character_change(character_save);
 }
 
 static void theme_keep(void)
@@ -176,7 +188,8 @@ static volatile int frames_sent;
 static int64_t render_start;
 static float render_ms; /* LVGL's own drawing, without waiting for the panel */ /* frames that reached the panel, for the status line */
 static float refr_ms; /* LVGL refresh time, see refr_cb */
-static volatile int panel_want = 100, panel_lit = 100; /* the screen: 0 off (asleep), 25 dimmed, 100; the panel task applies it */
+static volatile int panel_want = 100, panel_lit = 100;
+static volatile bool panel_idle; /* also true when a standby portrait stays visible */
 static float face_ms[3]; /* face draw: whole, this core's band, the worker's band (ms, smoothed) */
 static float refr_worst, face_worst; /* the slowest refresh and face draw since the last status line, ms */
 static const char *refr_worst_on = ""; /* the screen it was on */
@@ -257,17 +270,17 @@ static bool pmu_init(i2c_master_bus_handle_t bus)
     return true;
 }
 
-static struct { int mv, pct; bool charging, usb; } bat = {.pct = -1};
-
 static void pmu_battery(void)
 {
     int s1 = pmu_get(AXP_STATUS1), s2 = pmu_get(AXP_STATUS2), pct = pmu_get(AXP_BAT_PERCENT);
     int vh = pmu_get(AXP_VBAT_H), vl = pmu_get(AXP_VBAT_H + 1);
     if (s1 < 0) return;
     bool present = s1 & 0x08, charging = s2 >= 0 && ((s2 >> 5) & 0x03) == 0x01;
-    bat.pct = present && pct >= 0 && pct <= 100 ? pct : -1, bat.charging = charging, bat.usb = s1 & 0x20;
-    bat.mv = present && vh >= 0 && vl >= 0 ? (vh & 0x3F) << 8 | vl : 0;
-    shell_battery(bat.pct, charging);
+    shell_battery((shell_battery_t){
+        .pct = present && pct >= 0 && pct <= 100 ? pct : -1,
+        .mv = present && vh >= 0 && vl >= 0 ? (vh & 0x3F) << 8 | vl : 0,
+        .valid = true, .present = present, .charging = present && charging, .usb = s1 & 0x20,
+    });
 }
 
 /* ---------- the battery log: a row a minute in flash, to measure what a charge lasts ----------
@@ -296,6 +309,7 @@ static void batlog_load(void)
 
 static void batlog_put(int lit_pct)
 {
+    shell_battery_t bat = shell_battery_state();
     if (!batlog || bat.pct < 0) return;
     batrow_t r = {batlog_seq++, (uint32_t)(esp_timer_get_time() / 1000000), (uint16_t)bat.mv, (uint8_t)bat.pct,
                   (uint8_t)(bat.charging | bat.usb << 1 | pip_eco_on() << 2), (uint8_t)lit_pct, {'P', 'b', '1'}};
@@ -333,9 +347,8 @@ static bool pmu_pwr_pressed(void)
 }
 
 /* 50 Hz: accelerometer and the BOOT key into the UI, plus a status line every 5 s */
-/* While the screen is lit the chip runs flat out (the face needs both cores at 240 MHz); dark, these locks go and
-   it drops to 80 MHz and light-sleeps between wakeups, unless something else holds it (Bluetooth between its radio
-   events, an open I2S, the USB host on the debug port). */
+/* The original face and apps need full speed. Portraits use dynamic frequency scaling.
+   With the screen off, release both locks so the chip can light-sleep between wakeups. */
 static esp_pm_lock_handle_t lit_cpu, lit_awake;
 static void pm_start(void)
 {
@@ -355,11 +368,20 @@ static void pm_keep_pins(void)
     for (int k = 0; k < sizeof keep / sizeof keep[0]; k++) gpio_sleep_sel_dis(keep[k]);
 }
 
-static void pm_lit(bool lit)
+static void pm_lit(bool visible, bool fast)
 {
-    if (lit) esp_pm_lock_acquire(lit_cpu), esp_pm_lock_acquire(lit_awake);
-    else esp_pm_lock_release(lit_awake), esp_pm_lock_release(lit_cpu);
-    ESP_LOGI(TAG, "chip %s", lit ? "awake" : "sleeping between wakeups");
+    static bool visible_held = true, fast_held = true;
+    if (fast != fast_held) {
+        if (fast) esp_pm_lock_acquire(lit_cpu);
+        else esp_pm_lock_release(lit_cpu);
+        fast_held = fast;
+    }
+    if (visible != visible_held) {
+        if (visible) esp_pm_lock_acquire(lit_awake);
+        else esp_pm_lock_release(lit_awake);
+        visible_held = visible;
+        ESP_LOGI(TAG, "chip %s", visible ? "awake" : "sleeping between wakeups");
+    }
 }
 
 static void sensors_task(void *arg)
@@ -369,7 +391,7 @@ static void sensors_task(void *arg)
     if (!power) ESP_LOGW(TAG, "AXP2101 not answering: no battery level, no PWR key");
     int64_t last_bat = 0, last_batlog = esp_timer_get_time();
     int lit = 0, ticks = 0;
-    bool ble_off = false, lit_held = true;
+    bool ble_off = false;
     batlog_load();
     gpio_config_t io = {.pin_bit_mask = 1ULL << BOOT_GPIO, .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE};
     gpio_config(&io);
@@ -377,7 +399,7 @@ static void sensors_task(void *arg)
     int boot_prev = 1;
     float mic_peak = 0;
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(panel_idle ? 40 : 20));
         int64_t now = esp_timer_get_time();
         float dt = (now - last) / 1e6f, a[3], g[3];
         last = now;
@@ -403,14 +425,18 @@ static void sensors_task(void *arg)
         if (pwr) shell_button(PIP_BTN_PWR);
         if (power && now - last_bat > 2000000) last_bat = now, pmu_battery();
         theme_keep();
+        shell_battery_t bat = shell_battery_state();
         pip_info_t in;
         pip_get_info(&in);
         panel_want = pip_display_level();
-        bool quiet = pip_eco_on() && !panel_want; /* saving energy: Bluetooth sleeps with the screen */
+        bool idle = pip_idle();
+        panel_idle = idle;
+        bool fast = !idle && (!pip_uses_portrait() || strcmp(shell_where(), "pip"));
+        bool quiet = pip_eco_on() && idle;
         ui_unlock();
         boot_prev = boot;
         if (quiet != ble_off) ble_off = quiet, ble_quiet(quiet);
-        if (lit_held != (panel_want > 0)) lit_held = panel_want > 0, pm_lit(lit_held);
+        pm_lit(!idle, fast);
         lit += panel_want > 0, ticks++;
         if (now - last_batlog > 60000000) last_batlog = now, batlog_put(lit * 100 / ticks), lit = ticks = 0;
 
@@ -461,18 +487,21 @@ static void mic_task(void *arg)
     esp_codec_dev_set_in_gain(mic, MIC_GAIN_DB);
     static int16_t buf[AUDIO_RATE / 50];
     bool open = true;
-    for (int k = 0;; k++) {
-        if (k % 25 == 0) { /* twice a second: does anyone listen? (Pip's breath and bangs, the noise meter) */
+    int64_t next_check = 0;
+    for (;;) {
+        int64_t now = esp_timer_get_time();
+        if (now >= next_check || (panel_idle && open)) {
             ui_lock();
-            bool want = pip_mic_wanted() || !strcmp(shell_where(), "noise");
+            bool want = !panel_idle && (pip_mic_wanted() || !strcmp(shell_where(), "noise"));
             ui_unlock();
             if (want != open) {
                 if (want) open = esp_codec_dev_open(mic, &fs) == ESP_CODEC_DEV_OK, esp_codec_dev_set_in_gain(mic, MIC_GAIN_DB);
                 else esp_codec_dev_close(mic), mic_stop(), open = false;
                 ESP_LOGI(TAG, "microphone %s", open ? "on" : "off");
             }
+            next_check = now + (open ? 500000 : 100000);
         }
-        if (!open) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+        if (!open) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
         if (esp_codec_dev_read(mic, buf, sizeof buf) == ESP_CODEC_DEV_OK) mic_feed(buf, AUDIO_RATE / 50, AUDIO_RATE);
         else vTaskDelay(pdMS_TO_TICKS(20));
     }
@@ -493,9 +522,9 @@ static void audio_task(void *arg)
     bool open = true;
     for (;;) {
         if (!voice_busy()) {
-            /* an open I2S keeps the chip awake: shut it while dark and silent (and the mic, sharing it, is shut) */
-            if (open && !panel_want && !mic_on()) esp_codec_dev_close(spk), open = false;
-            vTaskDelay(pdMS_TO_TICKS(20));
+            /* An open I2S keeps the chip awake. Close it when idle and silent, after the mic has closed. */
+            if (open && panel_idle && !mic_on()) esp_codec_dev_close(spk), open = false;
+            vTaskDelay(pdMS_TO_TICKS(panel_idle ? 40 : 20));
             continue;
         }
         if (!open) open = true, esp_codec_dev_open(spk, &fs), esp_codec_dev_set_out_vol(spk, 70);
@@ -660,9 +689,9 @@ static void lvgl_task(void *arg)
         ui_lock();
         uint32_t wait = lv_timer_handler();
         ui_unlock();
-        /* Pip's tick asks every 4 ms; dark, nothing is drawn, so 20 times a second lets the chip sleep between */
-        uint32_t cap = panel_lit ? 10 : 50;
-        if (!panel_lit) wait = cap;
+        /* Poll touch within 50 ms in standby, even when nothing needs drawing. */
+        uint32_t cap = panel_idle ? 50 : 16;
+        if (panel_idle) wait = cap;
         vTaskDelay(pdMS_TO_TICKS(wait < 1 ? 1 : wait > cap ? cap : wait));
     }
 }

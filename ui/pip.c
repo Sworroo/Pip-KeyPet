@@ -229,6 +229,21 @@ static int mood_voice(int mood)
 #define FEAT(f) (!(s.feat_off >> (f) & 1))
 #define HEARS(f) (FEAT(f) && !s.eco) /* listening for breath or bangs keeps the mic on: off when saving energy */
 #define ECO_FRAME_MS 50 /* energy saving: at most 20 frames a second (the face is most of the battery after the panel) */
+static int character_id = CHAR_PIP;
+static void (*character_changed)(int id);
+int pip_character(void) { return character_id; }
+bool pip_uses_portrait(void) { return character_id != CHAR_PIP; }
+void pip_on_character_change(void (*cb)(int id)) { character_changed = cb; }
+bool pip_set_character(int id)
+{
+    if (id < CHAR_CHIIKAWA || id >= CHAR_COUNT) return false;
+    if (id != character_id) {
+        character_id = id;
+        if (character_changed) character_changed(id);
+    }
+    return true;
+}
+
 void pip_eco(bool on) { s.eco = on; }
 bool pip_eco_on(void) { return s.eco; }
 bool pip_mic_wanted(void) { return HEARS(PIP_F_BLOW) || HEARS(PIP_F_NOISE); }
@@ -287,11 +302,14 @@ void pip_time(int64_t now, int tz_min)
 void pip_shake_ok(bool ok) { s.no_shakes = !ok; }
 void pip_wake_up(void) { s.intro = 0, s.open.x = 0, s.open.v = 0; }
 
-void pip_battery(int pct, bool charging)
+static bool usb_power;
+
+void pip_battery(int pct, bool charging, bool usb)
 {
     if (charging && !s.bat_charging && s.bat_pct >= 0 && FEAT(PIP_F_BATTERY)) react(PIP_HAPPY, 4.0f, "charging");
     if (charging && FEAT(PIP_F_BATTERY)) s.pet.food = fminf(1, s.pet.food + 0.005f);
     s.bat_pct = pct, s.bat_charging = charging;
+    usb_power = usb;
 }
 
 void pip_action(int act)
@@ -333,28 +351,43 @@ void pip_note(void)
 /* lying face down the screen goes dark a second after he falls asleep; turned over, or a button, wakes it */
 #define DARK_AFTER_S 1.0f
 #define DARK_AGAIN_S 5.0f /* woken by a button while still face down: dark again after this */
-bool pip_display_on(void) { return !s.dark; }
 
-/* Power: left alone for a while (no touch, no button, not picked up, nothing from the phone) the screen dims, then goes
-   dark and the face stops drawing - the face and the panel are most of the battery. A touch, a button, picking him up
+/* Power: after idle the screen shows a still portrait or turns off, depending on battery. A touch, a button, picking him up
    (turned more than 25 degrees from how he lay) or a notification wakes him. Apps that are there to be looked at
    (the badge, a QR code, the torch...) hold him awake while open. */
 #define DIM_BEFORE_S 5.0f
+#define STANDBY_BATTERY_MIN 40
+#define STANDBY_LEVEL 10
 static struct {
     int after;      /* seconds to sleep, 0 = never */
     float idle, lp[3], g[3];
-    bool dozed, dim, hold;
+    bool dozed, dim, hold, keep_lit;
 } pw = {.after = 30};
 void pip_power(int seconds) { pw.after = seconds < 0 ? 0 : seconds, pw.idle = 0; }
 int pip_power_after(void) { return pw.after; }
-void pip_hold_awake(bool on) { pw.hold = on; }
-int pip_display_level(void) { return s.dark ? 0 : pw.dim ? 25 : 100; }
+bool pip_idle(void) { return s.dark || pw.dozed; }
+int pip_display_level(void)
+{
+    if (s.dark) return 0;
+    if (pw.dozed) return pip_uses_portrait() && (usb_power || s.bat_pct > STANDBY_BATTERY_MIN) ? STANDBY_LEVEL : 0;
+    return pw.dim ? 25 : 100;
+}
+bool pip_display_on(void) { return pip_display_level() > 0; }
 
 static void light_up(void)
 {
     pw.idle = 0, pw.dozed = pw.dim = false;
     s.dark = false;
     s.dark_in = s.imu.face_down && FEAT(PIP_F_FACEDOWN) ? DARK_AGAIN_S : 0;
+}
+
+void pip_hold_awake(bool on, bool keep_lit)
+{
+    if ((on && !pw.hold && pw.dozed) || (keep_lit && !pw.keep_lit && s.dark)) light_up();
+    if (pw.keep_lit && !keep_lit)
+        s.dark_in = s.imu.face_down && FEAT(PIP_F_FACEDOWN) ? DARK_AFTER_S : 0;
+    pw.hold = on;
+    pw.keep_lit = keep_lit;
 }
 
 void pip_seen(void)
@@ -576,15 +609,26 @@ static void power(float dt)
     }
     pw.idle += dt;
     if (pw.hold) pw.idle = 0;
-    if (s.dark || pw.after <= 0) { pw.dim = false; return; }
+    if (pip_idle() || pw.after <= 0) { pw.dim = false; return; }
     pw.dim = pw.idle > pw.after - fminf(DIM_BEFORE_S, pw.after * 0.5f);
     if (pw.idle > pw.after) {
-        s.dark = true, pw.dozed = true, pw.dim = false;
+        pw.dozed = true, pw.dim = false;
         memcpy(pw.g, pw.lp, sizeof pw.g);
     }
 }
 
-static void update(float dt)
+static void portrait_effects(int fx, const char *text, uint32_t color, float dt)
+{
+    effects(fx, dt);
+    if (text != s.text_shown) {
+        s.text_shown = text;
+        lv_label_set_text(s.text, text ? text : "");
+        lv_obj_set_style_text_color(s.text, lv_color_hex(color), 0);
+    }
+    if (text) lv_obj_align(s.text, LV_ALIGN_TOP_MID, 0, 48 + (int)(sinf(s.t * 3) * 6));
+}
+
+static bool update(float dt, bool home)
 {
     power(dt);
     /* reactions */
@@ -618,7 +662,7 @@ static void update(float dt)
         s.room_db += (db - s.room_db) * (1 - expf(-dt / 4)); /* a loud room becomes the room */
     }
     s.greet_t -= dt;
-    if (s.dark_in > 0 && (s.dark_in -= dt) <= 0) s.dark = true;
+    if (!pw.keep_lit && s.dark_in > 0 && (s.dark_in -= dt) <= 0) s.dark = true;
     if (s.react_mood >= 0 && (s.react_left -= dt) <= 0) {
         s.react_mood = -1;
         if (s.meet_pending) {
@@ -632,10 +676,20 @@ static void update(float dt)
     int mood = s.react_mood >= 0 ? s.react_mood : s.mood;
     if (mood != s.shown) {
         /* his own mood swings get a comment now and then, not every time */
-        if (s.react_mood < 0 && s.t - s.last_voice > 15 && lv_rand(0, 100) < 35) say(mood_voice(mood));
+        if (s.react_mood < 0 && !pip_idle() && s.t - s.last_voice > 15 && lv_rand(0, 100) < 35) say(mood_voice(mood));
         s.shown = mood;
         s.next_look = 0;
         s.squash.v -= 3.0f; /* anticipation: squash first, the spring overshoots into a stretch */
+    }
+    bool visible = home && pip_display_on();
+    bool portrait = pip_uses_portrait();
+    if (portrait && pip_idle()) {
+        bool drawn = visible && character_draw(character_id, PIP_ASLEEP, 0, 0, 1, 0);
+        character_visible(visible);
+        lv_obj_add_flag(s.canvas, LV_OBJ_FLAG_HIDDEN);
+        portrait_effects(FX_NONE, NULL, 0, dt);
+        s.t += dt;
+        return drawn;
     }
     const mood_def_t *m = &moods[mood];
     /* waking up after power-on: out of black, sleepy and lopsided, a shake, then off he goes */
@@ -706,8 +760,26 @@ static void update(float dt)
     s.tgx = fmaxf(-1.2f, fminf(1.2f, s.tgx));
     s.tgy = fmaxf(-1.0f, fminf(1.0f, s.tgy));
 
+    bool intro_dark = s.intro >= 0 && s.intro < 0.8f;
+    lv_obj_set_flag(s.canvas, LV_OBJ_FLAG_HIDDEN, portrait || intro_dark);
+    bool portrait_dirty = false;
+    if (portrait && visible && !intro_dark) {
+        float lean = s.eco ? 0 : 1;
+        float idle = !s.eco || s.touching || s.glance_left > 0 || s.react_mood >= 0;
+        float x = fmaxf(-1, fminf(1, s.tgx * idle + m->gx + lean * s.imu.tilt_x));
+        float y = fmaxf(-1, fminf(1, s.tgy * idle + m->gy + lean * s.imu.tilt_y));
+        portrait_dirty = character_draw(character_id, s.intro >= 0 ? PIP_SLEEPY : mood, x, y,
+                                        fmaxf(shut, m->closed), wink);
+    }
+    character_visible(portrait && !intro_dark);
+
+    if (portrait) {
+        portrait_effects(visible ? m->fx : FX_NONE, visible ? m->text : NULL, m->text_color, dt);
+        s.t += dt;
+        return portrait_dirty;
+    }
+
     for (float left = dt; left > 0; left -= 1.0f / 120) step(fminf(left, 1.0f / 120), m, mood == PIP_DIZZY && s.intro < 0);
-    lv_obj_set_flag(s.canvas, LV_OBJ_FLAG_HIDDEN, s.intro >= 0 && s.intro < 0.8f); /* black until he stirs */
     if (s.intro >= 3.0f) { /* the shake: the head whips side to side, fading out */
         float k = 1 - (s.intro - 3.0f) / 0.8f;
         s.head_yaw.x = sinf(s.intro * 34) * 0.45f * k, s.head_roll.x = sinf(s.intro * 27) * 0.25f * k;
@@ -765,8 +837,8 @@ static void update(float dt)
                                                  (uint8_t)(fminf(fmaxf(s.tint[2].x, 0), 1) * 255)));
     s.face.blush = fmaxf(s.blush.x, 0);
     /* the screen is dark: no rain, no bobbing "?" - they would keep LVGL drawing for nobody */
-    effects(s.dark ? FX_NONE : m->fx, dt);
-    const char *text = s.dark ? NULL : m->text;
+    effects(pip_display_on() ? m->fx : FX_NONE, dt);
+    const char *text = pip_display_on() ? m->text : NULL;
 
     /* text above the eyes: swearing shakes, a question mark bobs */
     if (text != s.text_shown) {
@@ -792,6 +864,7 @@ static void update(float dt)
         if (worst <= 0) break;
         for (int i = 0; i < 2; i++) s.face.eye[i].x += mx, s.face.eye[i].y += my;
     }
+    return false;
 }
 
 /* LVGL redraws where an eye or a cheek was and is, a box each: boxes far apart stay apart, so the black between
@@ -953,12 +1026,19 @@ float pip_frame_worst(int secs, const char **mood, const char **reaction)
 
 static void tick_cb(lv_timer_t *t)
 {
-    (void)t;
+    bool home = lv_obj_get_screen(s.canvas) == lv_screen_active();
+    bool portrait = pip_uses_portrait();
     uint32_t el = lv_tick_elaps(s.last_tick);
     s.last_tick = lv_tick_get();
-    update(fminf(el / 1000.0f, 0.1f));
-    if (s.dark || lv_obj_get_screen(s.canvas) != lv_screen_active()) { /* dark, or an app is open: keep living, skip drawing */
+    bool portrait_dirty = update(fminf(el / 1000.0f, 0.1f), home);
+    if (portrait) lv_timer_set_period(t, !home || pip_idle() || s.eco ? ECO_FRAME_MS : 32);
+    else lv_timer_set_period(t, face_start ? 4 : 16);
+    if (!pip_display_on() || !home) {
         s.last_swap = lv_tick_get(); /* and the time away is no slow frame */
+        return;
+    }
+    if (portrait) {
+        if (portrait_dirty) frame_took((float)lv_tick_elaps(s.last_tick));
         return;
     }
     if (face_start) { /* the firmware draws the next frame in the background while LVGL shows this one */
@@ -1044,11 +1124,15 @@ void pip_create(lv_obj_t *parent)
     }
     s.canvas = lv_canvas_create(parent);
     lv_canvas_set_draw_buf(s.canvas, s.buf);
-    lv_obj_add_flag(s.canvas, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(s.canvas, touch_cb, LV_EVENT_PRESSED, NULL);
-    lv_obj_add_event_cb(s.canvas, touch_cb, LV_EVENT_PRESSING, NULL);
-    lv_obj_add_event_cb(s.canvas, touch_cb, LV_EVENT_RELEASED, NULL);
-    lv_obj_add_event_cb(s.canvas, touch_cb, LV_EVENT_PRESS_LOST, NULL);
+    character_create(parent);
+    lv_obj_t *touch = lv_obj_create(parent);
+    lv_obj_remove_style_all(touch);
+    lv_obj_set_size(touch, SCR, SCR);
+    lv_obj_remove_flag(touch, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(touch, touch_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(touch, touch_cb, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(touch, touch_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(touch, touch_cb, LV_EVENT_PRESS_LOST, NULL);
     dev_create(parent); /* over the canvas */
 
     s.face.color = 0xFFFF;

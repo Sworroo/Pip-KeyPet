@@ -27,7 +27,11 @@ static struct tm local_now(void)
 {
     time_t now = (time_t)shell_local_time();
     struct tm tm;
+#ifdef _WIN32
+    gmtime_s(&tm, &now);
+#else
     gmtime_r(&now, &tm);
+#endif
     return tm;
 }
 
@@ -1561,6 +1565,38 @@ static void style_open(lv_obj_t *scr)
     }
 }
 
+/* ================= character picker ================= */
+
+static void character_pick(lv_event_t *e)
+{
+    int id = (int)(intptr_t)lv_event_get_user_data(e);
+    if (!pip_set_character(id)) return;
+    lv_obj_t *list = lv_obj_get_parent(lv_event_get_target_obj(e));
+    for (int i = CHAR_CHIIKAWA; i < CHAR_COUNT; i++) {
+        lv_obj_t *button = lv_obj_get_child(list, i - CHAR_CHIIKAWA);
+        bool selected = i == id;
+        lv_obj_set_style_bg_color(button, lv_color_hex(selected ? th->accent : th->panel), 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(button, 0), lv_color_hex(selected ? th->bg : th->text), 0);
+    }
+}
+
+static void characters_open(lv_obj_t *scr)
+{
+    th_text_at(scr, th->body, th->text, "Персонажи", -1, 48);
+    lv_obj_t *list = lv_obj_create(scr);
+    lv_obj_remove_style_all(list);
+    lv_obj_remove_flag(list, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(list, 254, 216);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 126);
+    for (int i = CHAR_CHIIKAWA; i < CHAR_COUNT; i++) {
+        bool selected = i == pip_character();
+        lv_obj_t *button = th_box(list, 5, (i - CHAR_CHIIKAWA) * 54, 244, 45, th->radius, selected ? th->accent : th->panel);
+        lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_center(th_text(button, th->small, selected ? th->bg : th->text, character_name(i)));
+        lv_obj_add_event_cb(button, character_pick, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+    }
+}
+
 /* ================= games: a list of its own in the menu ================= */
 
 static void games_go(void *id) { shell_open(id); }
@@ -2270,21 +2306,108 @@ static void dc_open(lv_obj_t *scr)
     dc.timer = lv_timer_create(dc_step, 16, NULL);
 }
 
+/* ================= battery ================= */
+
+static struct {
+    lv_obj_t *percent, *status, *bar, *voltage, *source, *rate, *remaining;
+    lv_timer_t *timer;
+    shell_battery_t shown;
+    shell_discharge_t estimate_shown;
+} battery;
+
+static void battery_draw(lv_timer_t *timer)
+{
+    (void)timer;
+    shell_battery_t b = shell_battery_state(), old = battery.shown;
+    shell_discharge_t estimate = shell_discharge(), previous = battery.estimate_shown;
+    if (b.pct == old.pct && b.mv == old.mv && b.valid == old.valid && b.present == old.present
+        && b.charging == old.charging && b.usb == old.usb && estimate.tenths_per_hour == previous.tenths_per_hour
+        && estimate.minutes_left == previous.minutes_left) return;
+    battery.shown = b;
+    battery.estimate_shown = estimate;
+
+    bool has_pct = b.pct >= 0 && b.pct <= 100;
+    char percent[8] = "--", voltage[20] = "--";
+    if (has_pct) snprintf(percent, sizeof percent, "%d%%", b.pct);
+    if (b.mv > 0) snprintf(voltage, sizeof voltage, "%d,%03d В", b.mv / 1000, b.mv % 1000);
+    const char *status = "Нет данных", *source = "--";
+    if (b.valid) {
+        source = b.usb ? "USB" : b.present ? "От батареи" : "--";
+        if (!b.present) status = "Не обнаружен";
+        else if (b.charging) status = "Заряжается";
+        else if (!b.usb) status = "Разряжается";
+        else status = b.pct == 100 ? "Заряжен" : "Не заряжается";
+    }
+    lv_obj_set_style_text_font(battery.percent, has_pct ? th->digits : th->body, 0);
+    lv_obj_align(battery.percent, LV_ALIGN_TOP_MID, 0, has_pct ? 78 : 115);
+    lv_label_set_text(battery.percent, percent);
+    lv_label_set_text(battery.status, th_label(status));
+    lv_obj_set_style_text_color(battery.status, lv_color_hex(b.charging ? th->accent : th->text), 0);
+    lv_obj_set_width(battery.bar, has_pct ? 260 * b.pct / 100 : 0);
+    recolor(battery.bar, b.pct < 20 ? th->accent : th->good);
+    lv_label_set_text(battery.voltage, voltage);
+    lv_label_set_text(battery.source, th_label(source));
+    char rate[24] = "--", remaining[32] = "--";
+    if (estimate.tenths_per_hour) {
+        int speed = estimate.tenths_per_hour, minutes = estimate.minutes_left;
+        snprintf(rate, sizeof rate, "%d,%d %%/ч", speed / 10, speed % 10);
+        if (minutes >= 60) snprintf(remaining, sizeof remaining, "%d ч %02d мин", minutes / 60, minutes % 60);
+        else snprintf(remaining, sizeof remaining, "%d мин", minutes);
+    } else if (has_pct && b.valid && b.present && !b.usb && !b.charging) {
+        snprintf(remaining, sizeof remaining, "Замер");
+    }
+    lv_label_set_text(battery.rate, th_label(rate));
+    lv_label_set_text(battery.remaining, th_label(remaining));
+}
+
+static lv_obj_t *battery_row(lv_obj_t *scr, const char *caption, int y)
+{
+    th_text_at(scr, th->tiny, th->text, th_label(caption), 101, y);
+    lv_obj_t *value = th_text_at(scr, th->tiny, th->text, "", 0, y);
+    lv_obj_align(value, LV_ALIGN_TOP_RIGHT, -101, y);
+    return value;
+}
+
+static void battery_open(lv_obj_t *scr)
+{
+    th_header(scr, "Аккумулятор", 44);
+    battery.percent = th_text_at(scr, th->digits, th->text, "", -1, 78);
+    battery.status = th_text_at(scr, th->body, th->text, "", -1, 194);
+    int h = TH_TERMINAL ? 10 : 8, radius = th->radius ? h / 2 : 0;
+    th_box(scr, 103, 239, 260, h, radius, th_off());
+    battery.bar = th_box(scr, 103, 239, 0, h, radius, th->good);
+    battery.voltage = battery_row(scr, "напряжение", 266);
+    battery.source = battery_row(scr, "питание", 294);
+    battery.rate = battery_row(scr, "разряд", 322);
+    battery.remaining = battery_row(scr, "примерно", 350);
+    if (TH_TERMINAL) th_footer(scr, TH_DOWN " назад", 390);
+    battery.shown.pct = -2; /* first paint even before the board reports a reading */
+    battery_draw(NULL);
+    battery.timer = lv_timer_create(battery_draw, 500, NULL);
+}
+
+static void battery_close(void)
+{
+    lv_timer_delete(battery.timer);
+    battery.timer = NULL;
+}
+
 /* ================= the list: the first one sits in the middle of the honeycomb ================= */
 
 const app_t apps[] = {
     {.id = "clock", .name = "Часы", .icon = ICON_CLOCK, .color = 0x0091FF, .open = clock_open, .close = clock_close},
-    {.id = "care", .name = "Пип", .icon = ICON_PIP, .color = 0x00DAC3, .open = care_open, .close = care_close},
+    {.id = "care", .name = "Уход", .icon = ICON_PIP, .color = 0x00DAC3, .open = care_open, .close = care_close},
     {.id = "qr", .name = "Quick QR", .icon = ICON_QR, .color = 0x48484A, .open = qr_open, .close = qr_close, .awake = true},
     {.id = "noise", .name = "Шумомер", .icon = ICON_NOISE, .color = 0x34C759, .open = nz_open, .close = nz_close, .awake = true},
     {.id = "badge", .name = "Бейдж", .icon = ICON_BADGE, .color = 0x6D7CFF, .open = badge_open, .button = badge_button, .awake = true},
     {.id = "timer", .name = "Таймер", .icon = ICON_TIMER, .color = 0xFF9230, .open = timer_open, .close = timer_close,
      .button = timer_button, .awake = true},
     {.id = "stopwatch", .name = "Секундомер", .icon = ICON_STOPWATCH, .color = 0xFF4245, .open = sw_open, .close = sw_close,
-     .button = sw_button, .awake = true},
+     .button = sw_button, .keep_lit = true},
     {.id = "torch", .name = "Фонарик", .icon = ICON_TORCH, .color = 0xFFD600, .open = torch_open, .awake = true},
-    {.id = "games", .name = "Игры", .icon = ICON_GAME, .color = 0xDB34F2, .open = games_open},
+    {.id = "games", .name = "Игры", .icon = ICON_GAME, .color = 0xDB34F2, .open = games_open, .keep_lit = true},
     {.id = "style", .name = "Стиль", .icon = ICON_THEME, .color = 0x3CD3FE, .open = style_open, .button = style_button},
+    {.id = "characters", .name = "Персонажи", .icon = ICON_PIP, .color = 0xE79BCB, .open = characters_open},
     {.id = "notify", .name = "Уведомления", .icon = ICON_BELL, .color = 0xFF375F, .open = phone_notify_open, .close = phone_notify_close,
      .button = phone_notify_button, .vertical = true},
     {.id = "music", .name = "Музыка", .icon = ICON_MUSIC, .color = 0xFF375F, .open = phone_music_open, .close = phone_music_close,
@@ -2295,20 +2418,22 @@ const app_t apps[] = {
     {.id = "remote", .name = "Пульт", .icon = ICON_REMOTE, .color = 0x5E5CE6, .open = phone_remote_open, .close = phone_remote_close,
      .button = phone_remote_button,
      .button_up = phone_remote_button_up, .imu = phone_remote_imu, .gyro = phone_remote_gyro, .awake = true},
+    {.id = "battery", .name = "Батарея", .icon = ICON_BATTERY, .color = 0x34C759, .open = battery_open, .close = battery_close},
     /* the games, listed by "games" and not in the menu */
     {.id = "ball", .name = "Шарик", .icon = ICON_GAME, .color = 0xDB34F2, .open = game_open, .close = game_close, .imu = game_imu,
-     .button = game_button, .group = "games"},
-    {.id = "xo", .name = "Крестики-нолики", .icon = ICON_XO, .open = xo_open, .close = xo_close, .group = "games"},
+     .button = game_button, .keep_lit = true, .group = "games"},
+    {.id = "xo", .name = "Крестики-нолики", .icon = ICON_XO, .open = xo_open, .close = xo_close, .keep_lit = true, .group = "games"},
     {.id = "eight", .name = "Шар-восьмёрка", .icon = ICON_EIGHT, .open = e8_open, .close = e8_close, .imu = e8_imu, .button = e8_button,
-     .group = "games"},
+     .keep_lit = true, .group = "games"},
     {.id = "coin", .name = "Монетка", .icon = ICON_COIN, .open = cn_open, .close = cn_close, .imu = cn_imu, .button = cn_button,
-     .group = "games"},
+     .keep_lit = true, .group = "games"},
     {.id = "dice", .name = "Кубик", .icon = ICON_DICE, .open = dc_open, .close = dc_close, .imu = dc_imu, .button = dc_button,
-     .group = "games"},
+     .keep_lit = true, .group = "games"},
     {.id = "maze", .name = "Лабиринт", .icon = ICON_MAZE, .open = mz_open, .close = mz_close, .imu = mz_imu, .button = mz_button,
-     .group = "games"},
+     .keep_lit = true, .group = "games"},
 };
-const int app_total = sizeof apps / sizeof apps[0];
-const int app_count = app_total - 6; /* the games above are not in the menu */
+enum { APP_TOTAL = sizeof apps / sizeof apps[0] };
+const int app_total = APP_TOTAL;
+const int app_count = APP_TOTAL - 6; /* the games above are not in the menu */
 
 void apps_init(void) { lv_timer_create(timer_watch, 250, NULL); }

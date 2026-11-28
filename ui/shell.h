@@ -31,6 +31,7 @@ typedef struct {
     void (*button_up)(int id);                            /* may be NULL; the key let go (for holding it) */
     bool vertical;                                        /* the app uses vertical drags itself: no swipe-down back */
     bool awake;                                           /* there to be looked at: no falling asleep while it is open */
+    bool keep_lit;                                        /* also keep the display on when face down */
     const char *group;                                    /* NULL: in the menu; else the id of the app that lists it (back goes there) */
 } app_t;
 
@@ -41,7 +42,18 @@ void apps_init(void);                  /* background work that outlives an open 
 void shell_home(void);                 /* back to Pip */
 void shell_updating(void);             /* "Обновление" over everything, held lit: the panel is about to flash */
 int64_t shell_local_time(void);        /* seconds, already shifted to the local zone: feed it to gmtime_r */
-void shell_battery(int percent, bool charging); /* from the power chip; -1 = unknown */
+typedef struct {
+    int pct, mv; /* -1% or 0 mV means the measurement is unavailable */
+    bool valid, present, charging, usb;
+} shell_battery_t;
+
+typedef struct {
+    int tenths_per_hour, minutes_left; /* a zero rate means the estimate is unavailable */
+} shell_discharge_t;
+
+void shell_battery(shell_battery_t reading);
+shell_battery_t shell_battery_state(void);
+shell_discharge_t shell_discharge(void);
 int shell_battery_level(bool *charging);        /* -1 = unknown */
 const char *shell_battery_text(void);           /* "82%", "82%+" while charging, "--" */
 lv_draw_buf_t *shell_icon(int icon);   /* the carousel's icon sprite, to reuse inside an app */

@@ -4,6 +4,7 @@
 #include <stdbool.h>
 
 #include "moods.h"
+#include "character.h"
 
 enum { PIP_BTN_PWR, PIP_BTN_BOOT };
 enum { PIP_ACT_FEED, PIP_ACT_PLAY };
@@ -22,6 +23,10 @@ typedef struct {
 } pip_info_t;
 
 void pip_create(lv_obj_t *parent);
+int pip_character(void);
+bool pip_set_character(int id);
+void pip_on_character_change(void (*cb)(int id));
+bool pip_uses_portrait(void);
 void pip_set_mood(int mood);                      /* pin a mood by hand (turns the automatic one off) */
 void pip_auto(bool on);                           /* mood follows the pet's needs and day */
 void pip_time(int64_t unix_s, int tz_min);        /* wall clock, call often; the pet catches up any gap */
@@ -39,20 +44,21 @@ bool pip_dev_on(void);
 void pip_dev_note(const char *line);      /* the host's line for the HUD: memory, the panel */
 void pip_power(int seconds);             /* fall asleep (screen off, no drawing) after this long left alone; 0 = never */
 int pip_power_after(void);
-void pip_hold_awake(bool on);              /* an app that is there to be looked at keeps him awake */
-int pip_display_level(void);               /* the panel: 0 off, 25 dimmed (about to sleep), 100 */
+void pip_hold_awake(bool on, bool keep_lit); /* keep the display awake, optionally even face down */
+int pip_display_level(void);               /* brightness multiplier in percent */
+bool pip_idle(void);                       /* asleep, including the dim standby portrait */
 void pip_eco(bool on);                     /* energy saving: fewer frames, the eyes ignore the tilt, no listening for breath or bangs */
 bool pip_eco_on(void);
 bool pip_mic_wanted(void);                 /* Pip listens: the host may switch the microphone off when he does not */
 void pip_wake(void);                       /* something to look at: wake up */
 void pip_wake_up(void);                   /* power-on: eyes open out of black, sleepy, a shake, playful */
 void pip_shake_ok(bool ok);                /* false while an app wants the shakes for itself */
-void pip_battery(int pct, bool charging); /* plugged in he eats and cheers up; under 10% he is tired */
+void pip_battery(int pct, bool charging, bool usb);
 void pip_pet_rebase(int64_t now); /* the clock jumped (a made-up time replaced by the real one): do not age him for it */
 void pip_imu(float ax, float ay, float az, float dt); /* accelerometer in g, device axes, see imu.h */
 void pip_button(int id);                          /* short press of a side button */
 void pip_meet(void);                              /* hand him to someone: he decides if he likes them */
-bool pip_display_on(void);                        /* false: lying face down, the screen may go dark (nothing is drawn) */
+bool pip_display_on(void);
 void pip_seen(void);                              /* someone touched him or pressed a button: after hours alone he greets or sulks */
 enum { PIP_GAME_WON, PIP_GAME_LOST, PIP_GAME_RECORD };
 void pip_game(int result);                        /* PIP_GAME_*, his side: he beat you, you beat him, a new best with him */
